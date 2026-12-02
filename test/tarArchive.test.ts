@@ -34,7 +34,6 @@ const listArchive = async (file: string): Promise<ListedEntry[]> => {
         gid: entry.gid,
         size: entry.size,
       })
-      entry.resume()
     },
   })
   return entries
