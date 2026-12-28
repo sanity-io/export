@@ -1,7 +1,4 @@
-import {setTimeout as delay} from 'node:timers/promises'
-
 import type {AssetHandler} from './AssetHandler.js'
-import {DEFAULT_RETRY_DELAY} from './constants.js'
 import {getUserAgent} from './getUserAgent.js'
 import {requestStream} from './requestStream.js'
 import type {AssetDocument, NormalizedExportOptions} from './types.js'
@@ -41,53 +38,41 @@ async function downloadBatch(
     'User-Agent': getUserAgent(),
     Authorization: `Bearer ${options.client.config().token}`,
   }
-  const attempts = Math.max(1, options.maxRetries)
-  let documents: AssetDocument[] = []
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    signal.throwIfAborted()
-    const response = await requestStream({
-      url,
-      headers,
-      signal,
-      maxRetries: options.maxRetries,
-      readTimeout: options.readTimeout,
-      ...(options.retryDelayMs !== undefined && {retryDelayMs: options.retryDelayMs}),
-    })
-    const chunks: Buffer[] = []
-    for await (const chunk of response) chunks.push(Buffer.from(chunk))
-    const body = Buffer.concat(chunks).toString('utf8')
-    if (response.statusCode !== 200) {
-      if ([401, 403, 404].includes(response.statusCode ?? 0)) {
-        console.warn(
-          '⚠ Asset lookup failed with HTTP %d (ignoring): %s',
-          response.statusCode,
-          ids.join(', '),
-        )
-        return
-      }
-      if (
-        (response.statusCode === 429 || (response.statusCode ?? 0) >= 500) &&
-        attempt + 1 < attempts
-      ) {
-        await delay(options.retryDelayMs ?? DEFAULT_RETRY_DELAY, undefined, {signal})
-        continue
-      }
-      throw new Error(
-        `Could not retrieve referenced assets (HTTP ${response.statusCode}). Check dataset access and retry the export.`,
+  const response = await requestStream({
+    url,
+    headers,
+    signal,
+    maxRetries: options.maxRetries,
+    readTimeout: options.readTimeout,
+    ...(options.retryDelayMs !== undefined && {retryDelayMs: options.retryDelayMs}),
+  })
+  const chunks: Buffer[] = []
+  for await (const chunk of response) chunks.push(Buffer.from(chunk))
+  if (response.statusCode !== 200) {
+    if ([401, 403, 404].includes(response.statusCode ?? 0)) {
+      console.warn(
+        '⚠ Asset lookup failed with HTTP %d (ignoring): %s',
+        response.statusCode,
+        ids.join(', '),
       )
+      return
     }
-    let result: {documents?: AssetDocument[]}
-    try {
-      result = JSON.parse(body) as typeof result
-      if (!Array.isArray(result?.documents)) throw new Error('Missing documents')
-    } catch (cause) {
-      throw new Error(
-        'Could not read the referenced asset documents. Retry the export; if this continues, contact Sanity support.',
-        {cause},
-      )
+    throw new Error(
+      `Could not retrieve referenced assets (HTTP ${response.statusCode}). Check dataset access and retry the export.`,
+    )
+  }
+  let documents: AssetDocument[]
+  try {
+    const result = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      documents?: AssetDocument[]
     }
+    if (!Array.isArray(result?.documents)) throw new Error('Missing documents')
     documents = result.documents
-    break
+  } catch (cause) {
+    throw new Error(
+      'Could not read the referenced asset documents. Retry the export; if this continues, contact Sanity support.',
+      {cause},
+    )
   }
   for (const id of ids) {
     const doc = documents.find((document) => document?._id === id)

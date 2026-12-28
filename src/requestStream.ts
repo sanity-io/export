@@ -13,19 +13,74 @@ import {
 import {debug} from './debug.js'
 import type {RequestStreamOptions, ResponseStream} from './types.js'
 
-interface ErrorWithResponse extends Error {
+// Node reduces larger timeouts to 1 ms.
+const MAX_TIMER_MS = 2 ** 31 - 1
+
+interface RequestError extends Error {
+  code?: string
+  statusCode?: number
   response?: {
     statusCode?: number
   }
 }
 
-// Note the lack of a `retry()` middleware: retrying is the caller's business here, since
-// how many attempts to make (and how long to wait between them) differs between the
-// document stream and the asset downloads. See `maxRetries` / `retryDelayMs` below.
+// File downloads retry the entire write, so the queue needs the server's delay too.
+export class RetryableHttpError extends Error {
+  readonly statusCode: number
+  readonly retryAfterMs: number | undefined
+  body?: ResponseStream
+
+  constructor(response: StreamResponse) {
+    super(`HTTP ${response.status} ${response.statusText}`.trim())
+    this.statusCode = response.status
+    this.retryAfterMs = parseRetryAfter(response.headers.get('retry-after'))
+  }
+}
+
+function parseRetryAfter(header: string | null): number | undefined {
+  if (!header) return undefined
+
+  const seconds = Number(header)
+  if (Number.isNaN(seconds)) {
+    const retryAt = Date.parse(header)
+    if (Number.isNaN(retryAt)) return undefined
+    return Math.max(0, retryAt - Date.now())
+  }
+
+  // Number also accepts signs, decimals and exponents. HTTP delay-seconds only allows digits.
+  if (!/^\d+$/.test(header)) return undefined
+  return seconds * 1000
+}
+
+interface RetryOptions {
+  target: string
+  attempt: number
+  maxAttempts: number
+  retryDelayMs: number | undefined
+  signal: AbortSignal | undefined
+}
+
+export function waitForRetry(error: RequestError, options: RetryOptions) {
+  const retryAfterMs = error instanceof RetryableHttpError ? error.retryAfterMs : undefined
+  const useRetryAfter = retryAfterMs !== undefined && retryAfterMs <= MAX_TIMER_MS
+  const ms = useRetryAfter ? retryAfterMs : (options.retryDelayMs ?? DEFAULT_RETRY_DELAY)
+  const status = error.statusCode ?? error.response?.statusCode
+  const reason = status ? `HTTP ${status}` : (error.code ?? error.name)
+  debug(
+    'Retrying %s after %s, attempt %d/%d in %d ms (%s)',
+    options.target,
+    reason,
+    options.attempt + 1,
+    options.maxAttempts,
+    ms,
+    useRetryAfter ? 'Retry-After' : 'fallback',
+  )
+  return delay(ms, undefined, {signal: options.signal})
+}
+
 const request = createRequester({
   as: 'stream',
-  // Non-2xx responses are handed back to the caller instead of throwing, so that the
-  // status code and the response body can be inspected (and retried) by the caller.
+  // Inspect the headers before get-it buffers an error body.
   httpErrors: false,
 })
 
@@ -42,20 +97,10 @@ export function setFetchImplementation(fetch: FetchFunction | undefined): void {
 }
 
 export async function requestStream(options: RequestStreamOptions): Promise<ResponseStream> {
-  const maxRetries =
-    options.maxRetries !== undefined ? options.maxRetries : DOCUMENT_STREAM_MAX_RETRIES
+  const maxAttempts = options.maxRetries ?? DOCUMENT_STREAM_MAX_RETRIES
+  const readTimeout = options.readTimeout ?? REQUEST_READ_TIMEOUT
 
-  const readTimeout = options.readTimeout !== undefined ? options.readTimeout : REQUEST_READ_TIMEOUT
-
-  const retryDelayMs =
-    options.retryDelayMs !== undefined ? options.retryDelayMs : DEFAULT_RETRY_DELAY
-
-  let error: ErrorWithResponse | undefined
-
-  let i = 0
-  do {
-    i++
-
+  for (let attempt = 1; ; attempt++) {
     try {
       options.signal?.throwIfAborted()
       const response = await request({
@@ -71,35 +116,47 @@ export async function requestStream(options: RequestStreamOptions): Promise<Resp
         redirect: 'error',
       })
 
+      // Kong can return a message-only JSON object that would pass as a document.
+      if (response.status === 429 || response.status >= 500) {
+        const error = new RetryableHttpError(response)
+        // Only read the final API error. A stalled body mustn't delay the next attempt.
+        const contentType = response.headers.get('content-type')
+        if (attempt === maxAttempts && contentType?.includes('application/json')) {
+          error.body = toResponseStream(response, readTimeout)
+        } else {
+          await response.body.cancel().catch((err) => debug('Failed to cancel error response', err))
+        }
+        throw error
+      }
+
       return toResponseStream(response, readTimeout)
     } catch (err) {
       options.signal?.throwIfAborted()
       const firstError = extractFirstError(err)
-      error = firstError instanceof Error ? firstError : toError(err)
+      const error: RequestError = firstError instanceof Error ? firstError : toError(err)
 
-      if (maxRetries === 0) {
+      if (maxAttempts === 0) {
         throw error
       }
 
-      if (error.response?.statusCode && error.response.statusCode < 500) {
-        break
+      const status = error.statusCode ?? error.response?.statusCode
+      if (attempt < maxAttempts && (!status || status === 429 || status >= 500)) {
+        await waitForRetry(error, {
+          target: URL.parse(options.url)?.pathname ?? 'request',
+          attempt,
+          maxAttempts,
+          retryDelayMs: options.retryDelayMs,
+          signal: options.signal,
+        })
+        continue
       }
 
-      if (i < maxRetries) {
-        debug('Error, retrying after %d ms: %s', retryDelayMs, error.message)
-        await delay(retryDelayMs, undefined, {signal: options.signal})
+      if (error instanceof RetryableHttpError && error.body) {
+        await tryThrowFriendlyError(error.body)
       }
+      throw new Error(`Export: Failed to fetch ${options.url}: ${error.message}`)
     }
-  } while (i < maxRetries)
-
-  await tryThrowFriendlyError(error)
-
-  // oxlint-disable-next-line typescript/no-unnecessary-condition
-  if (!error) {
-    throw new Error(`Export: Failed to fetch ${options.url}: Unknown error`)
   }
-
-  throw new Error(`Export: Failed to fetch ${options.url}: ${error.message}`)
 }
 
 /**

@@ -80,13 +80,87 @@ describe('requestStream', () => {
     await expect(readAll(stream)).resolves.toBe('hello')
   })
 
-  test('hands back non-2xx responses instead of throwing', async () => {
+  test('hands back non-retryable HTTP errors to the caller', async () => {
     mock.on('GET', 'https://example.test/missing').respond({status: 404, body: 'nope'})
 
     const stream = await requestStream({url: 'https://example.test/missing', maxRetries: 0})
 
     expect(stream.statusCode).toBe(404)
     await expect(readAll(stream)).resolves.toBe('nope')
+  })
+
+  test.each([
+    [429, '10', 10_000],
+    [503, '10', 10_000],
+    [503, undefined, 500],
+  ] as const)('cancels HTTP %i with Retry-After %s and waits %i ms', async (status, header, ms) => {
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout'], fakeNodeBuiltins: true})
+    const url = 'https://example.test/data/export/test'
+    const body = streamBody(streamStall())
+    const headers = header === undefined ? {} : {'Retry-After': header}
+    mock.on('GET', url).respond({status, headers, body}).respond({status: 200, body: 'recovered'})
+
+    const result = requestStream({url, maxRetries: 2, retryDelayMs: 500}).then(readAll)
+    await vi.advanceTimersByTimeAsync(ms - 1)
+    expect(body.cancelCount).toBe(1)
+    expect(mock.getRequests()).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mock.getRequests()).toHaveLength(2)
+    await expect(result).resolves.toBe('recovered')
+  })
+
+  test('preserves the HTTP status when the final gateway response is malformed', async () => {
+    const url = 'https://example.test/data/export/test'
+    mock.on('GET', url).respond({
+      status: 502,
+      headers: {'Content-Type': 'application/json'},
+      body: '{"message":',
+    })
+
+    await expect(requestStream({url, maxRetries: 1})).rejects.toThrow('HTTP 502')
+  })
+
+  test.each([
+    ['Fri, 01 Jan 2027 00:00:04 GMT', 4000],
+    ['Thu, 31 Dec 2026 23:59:59 GMT', 0],
+    ['0', 0],
+    ['-1', 500],
+    ['1.5', 500],
+    ['1e3', 500],
+    ['soon', 500],
+    ['9999999999', 500],
+    [undefined, 500],
+  ] as const)('retries a 429 with Retry-After %s after %i ms', async (header, expected) => {
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'Date'], fakeNodeBuiltins: true})
+    vi.setSystemTime(new Date('2027-01-01T00:00:00Z'))
+    const url = 'https://example.test/limited'
+    const headers = header === undefined ? {} : {'retry-after': header}
+    mock.on('GET', url).respond({status: 429, headers}).respond({body: 'recovered'})
+
+    const start = Date.now()
+    const result = requestStream({url, retryDelayMs: 500}).then(readAll)
+    await vi.advanceTimersToNextTimerAsync()
+    expect(Date.now() - start).toBe(expected)
+    await expect(result).resolves.toBe('recovered')
+  })
+
+  test.each([0, 1, 3])('fails on a persistent 429 with maxRetries=%i', async (maxRetries) => {
+    const url = 'https://example.test/data/export/test'
+    mock.on('GET', url).respondPersist({status: 429, body: '{"message":"API rate limit exceeded"}'})
+
+    await expect(requestStream({url, maxRetries, retryDelayMs: 0})).rejects.toThrow('HTTP 429')
+    expect(mock.getRequests()).toHaveLength(Math.max(1, maxRetries))
+  })
+
+  test('cancels a Retry-After wait without opening another connection', async () => {
+    const controller = new AbortController()
+    const url = 'https://example.test/limited'
+    mock.on('GET', url).respond({status: 429, headers: {'Retry-After': '60'}})
+    const result = requestStream({url, signal: controller.signal})
+    setImmediate(() => controller.abort())
+
+    await expect(result).rejects.toMatchObject({name: 'AbortError'})
+    expect(mock.getRequests()).toHaveLength(1)
   })
 
   test('fails a response that stalls part-way through the body', async () => {

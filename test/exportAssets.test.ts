@@ -37,6 +37,7 @@ interface Scenario {
   lookupStatus?: number
   malformedLookup?: boolean
   downloadStatus?: number
+  retryAfter?: string
   failOnce?: boolean
   stall?: boolean
   brokenCursor?: boolean
@@ -74,6 +75,7 @@ describe('referenced asset exports', () => {
         }
         const status = scenario.failOnce && attempts > 1 ? 200 : (scenario.downloadStatus ?? 200)
         if (status !== 200) {
+          if (scenario.retryAfter) res.setHeader('Retry-After', scenario.retryAfter)
           res.writeHead(status)
           res.end('Asset unavailable')
           return
@@ -103,9 +105,10 @@ describe('referenced asset exports', () => {
       if (url.pathname.startsWith('/data/doc/')) {
         const ids = decodeURIComponent(url.pathname.split('/').at(-1)!).split(',')
         lookups.push(ids)
-        res.writeHead(
-          scenario.lookupFailOnce && lookups.length > 1 ? 200 : (scenario.lookupStatus ?? 200),
-        )
+        const status =
+          scenario.lookupFailOnce && lookups.length > 1 ? 200 : (scenario.lookupStatus ?? 200)
+        if (status !== 200 && scenario.retryAfter) res.setHeader('Retry-After', scenario.retryAfter)
+        res.writeHead(status)
         const body = scenario.malformedLookup
           ? '{broken'
           : JSON.stringify({
@@ -260,6 +263,36 @@ describe('referenced asset exports', () => {
     await expect(exportDataset(options)).resolves.toMatchObject({assetCount: 1})
     expect(attempts).toBe(2)
   })
+
+  test('honors Retry-After: 0 for both the asset lookup and download', async () => {
+    const options = await setup({
+      documents: [posts[1]!],
+      lookupStatus: 429,
+      lookupFailOnce: true,
+      downloadStatus: 429,
+      failOnce: true,
+      retryAfter: '0',
+    })
+    await expect(exportDataset({...options, retryDelayMs: 30_000})).resolves.toMatchObject({
+      assetCount: 1,
+    })
+    expect(lookups).toEqual([[imageId], [imageId]])
+    expect(attempts).toBe(2)
+  })
+
+  test.each(['lookup', 'download'])(
+    'limits attempts on a persistent asset %s 429',
+    async (step) => {
+      const options = await setup({
+        documents: [posts[1]!],
+        ...(step === 'lookup' ? {lookupStatus: 429} : {downloadStatus: 429}),
+      })
+      await expect(exportDataset({...options, maxAssetRetries: 3})).rejects.toThrow('HTTP 429')
+      expect(lookups).toHaveLength(step === 'lookup' ? 2 : 1)
+      expect(attempts).toBe(step === 'download' ? 3 : 0)
+      expect(await readdir(directory)).toEqual([])
+    },
+  )
 
   test.each(['filter', 'transform'])(
     'does not resolve assets removed by %s callback',

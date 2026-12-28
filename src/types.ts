@@ -109,21 +109,25 @@ export type ExportOptions = {
   assetConcurrency?: number
 
   /**
-   * Maximum number of times to retry downloading a failed asset.
+   * Maximum attempts per asset download, including the first request (default 10).
+   * Set to 0 to disable retries.
    *
-   * @note Only certain errors are retried (like network errors and 5xx responses).
+   * @note Only certain errors are retried, including network errors, HTTP 429 and 5xx responses.
    */
   maxAssetRetries?: number
 
   /**
-   * Maximum number of times to retry fetching documents from the source.
+   * Maximum attempts per document request or asset lookup, including the first
+   * request (default 5). Set to 0 to disable retries.
    *
-   * @note Only certain errors are retried (like network errors and 5xx responses).
+   * @note Retries cover network errors, HTTP 429 and 5xx responses.
+   * Each cursor page has its own attempt limit.
    */
   maxRetries?: number
 
   /**
-   * Delay between retry attempts in milliseconds.
+   * Delay between attempts in milliseconds when the server doesn't send a valid
+   * Retry-After header. Defaults to 1500.
    */
   retryDelayMs?: number
 
