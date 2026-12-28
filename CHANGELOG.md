@@ -5,6 +5,12 @@
 All notable changes to this project will be documented in this file. See
 [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [7.1.2](https://github.com/sanity-io/export/compare/v7.1.1...v7.1.2) (2026-12-28)
+
+### Bug Fixes
+
+- **export:** retry rate-limited requests using Retry-After ([2a595bf](https://github.com/sanity-io/export/commit/2a595bf50488be6716506ea6619a546185b5e659))
+
 ## [7.1.1](https://github.com/sanity-io/export/compare/v7.1.0...v7.1.1) (2026-11-10)
 
 ### Bug Fixes
