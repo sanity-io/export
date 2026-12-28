@@ -553,23 +553,87 @@ describe('export', () => {
     await expect(() => exportDataset(options)).rejects.toThrow(/Failed to fetch/)
   })
 
-  test('throws error if api responds with 5xx error consistently', async () => {
+  test.each([429, 503])('retries the document stream after HTTP %i', async (status) => {
+    const doc = {_id: 'first', _type: 'article'}
+    let attempts = 0
     server = await getServer((_req, res) => {
-      res.writeHead(500, 'Internal Server Error', {'Content-Type': 'application/json'})
-      res.end(
-        JSON.stringify({
-          error: 'Some Server Error',
-          message: 'Failed to stream from database',
-          statusCode: 500,
-        }),
-      )
+      if (++attempts === 1) {
+        if (status === 429) res.setHeader('Retry-After', '0')
+        res.writeHead(status)
+        res.end(status === 429 ? '{"error":"Too Many Requests"}' : 'Service unavailable')
+        return
+      }
+      res.end(JSON.stringify(doc))
     })
-    const {port} = server
-    const options = await getOptions({port})
-    await expect(() => exportDataset(options)).rejects.toThrowError(
-      'Export: HTTP 500: Some Server Error: Failed to stream from database',
-    )
+
+    const result = await exportDataset(await getOptions({port: server.port}))
+    expect(attempts).toBe(2)
+    await assertContents(result.outputPath, {documents: [doc]})
   })
+
+  test.each([429, 502])('retries only the failed cursor page after HTTP %i', async (status) => {
+    const documents = [
+      {_id: 'first', _type: 'article'},
+      {_id: 'second', _type: 'article'},
+    ]
+    const requests: string[] = []
+    server = await getServer((req, res) => {
+      requests.push(req.url!)
+      if (requests.length === 1) {
+        res.end(`${JSON.stringify(documents[0])}\n{"nextCursor":"page2"}\n`)
+      } else if (requests.length === 2) {
+        res.writeHead(status)
+        res.end(status === 429 ? '{"message":"API rate limit exceeded"}' : 'Bad Gateway')
+      } else {
+        res.end(JSON.stringify(documents[1]))
+      }
+    })
+
+    const options = await getOptions({port: server.port, mode: MODE_CURSOR, types: ['article']})
+    const result = await exportDataset(options)
+    expect(requests).toEqual([
+      '/data/export/source?nextCursor=&types=article',
+      '/data/export/source?nextCursor=page2&types=article',
+      '/data/export/source?nextCursor=page2&types=article',
+    ])
+    expect(result.documentCount).toBe(2)
+    await assertContents(result.outputPath, {documents})
+  })
+
+  test.each([429, 503])('keeps HTTP %i error messages out of the archive', async (status) => {
+    const message = status === 429 ? 'API rate limit exceeded' : 'Service unavailable'
+    server = await getServer((_req, res) => {
+      res.writeHead(status, {'Content-Type': 'application/json'})
+      res.end(JSON.stringify({message}))
+    })
+    const options = await getOptions({port: server.port})
+    await expect(exportDataset(options)).rejects.toThrow(`HTTP ${status}: ${message}`)
+    await expect(stat(options.outputPath)).rejects.toMatchObject({code: 'ENOENT'})
+  })
+
+  test.each(['Some Server Error', {description: 'Some Server Error'}])(
+    'reports the HTTP 500 error %j after exhausting all attempts',
+    async (error) => {
+      let attempts = 0
+      server = await getServer((_req, res) => {
+        attempts++
+        res.writeHead(500, 'Internal Server Error', {'Content-Type': 'application/json'})
+        res.end(
+          JSON.stringify({
+            error,
+            message: 'Failed to stream from database',
+            statusCode: 500,
+          }),
+        )
+      })
+      const {port} = server
+      const options = await getOptions({port})
+      await expect(() => exportDataset(options)).rejects.toThrowError(
+        'Export: HTTP 500: Some Server Error: Failed to stream from database',
+      )
+      expect(attempts).toBe(options.maxRetries)
+    },
+  )
 
   test('throws error if api responds with 400 error', async () => {
     server = await getServer((_req, res) => {

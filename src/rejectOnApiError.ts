@@ -1,17 +1,11 @@
 import type {Transform} from 'node:stream'
 
+import {createApiError, type ApiErrorBody} from './util/friendlyError.js'
 import {throughObj} from './util/streamHelpers.js'
 import type {SanityDocument} from './types.js'
 
-interface ErrorDocument {
+interface ErrorDocument extends ApiErrorBody {
   _id?: undefined
-  error:
-    | string
-    | {
-        description?: string
-        message?: string
-      }
-  message?: string
   statusCode?: number
 }
 
@@ -30,22 +24,8 @@ export function rejectOnApiError(): Transform {
     }
 
     if (isErrorDocument(doc)) {
-      // if we got a statusCode we can decorate the error with it
       if (doc.statusCode) {
-        const err = doc.error
-        const errorMessage =
-          typeof err === 'string'
-            ? err
-            : typeof err === 'object'
-              ? (err.description ?? err.message)
-              : undefined
-        callback(
-          new Error(
-            ['Export', `HTTP ${doc.statusCode}`, errorMessage, doc.message]
-              .filter((part): part is string => typeof part === 'string')
-              .join(': '),
-          ),
-        )
+        callback(createApiError(doc.statusCode, doc))
         return
       }
 

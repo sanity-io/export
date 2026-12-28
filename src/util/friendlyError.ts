@@ -1,75 +1,34 @@
-interface ErrorWithResponse {
-  response: {
-    body: NodeJS.ReadableStream
-    headers: Record<string, string>
-    statusCode?: number
-  }
-}
+import {json} from 'node:stream/consumers'
 
-interface ErrorBody {
-  error?: string
+import type {ResponseStream} from '../types.js'
+
+export interface ApiErrorBody {
+  error?: string | {description?: string; message?: string}
   message?: string
 }
 
-function isRecord(thing: unknown): thing is Record<string, unknown> {
-  return typeof thing === 'object' && thing !== null && !Array.isArray(thing)
-}
-
-function isErrorWithResponse(err: unknown): err is ErrorWithResponse {
-  if (!isRecord(err)) {
-    return false
-  }
-
-  if (!('response' in err) || !isRecord(err.response)) {
-    return false
-  }
-
-  const response = err.response
-  return (
-    'body' in response &&
-    isRecord(response.body) &&
-    'pipe' in response.body &&
-    'headers' in response &&
-    isRecord(response.headers)
+export function createApiError(status: number, {error, message}: ApiErrorBody): Error {
+  const detail = typeof error === 'string' ? error : (error?.description ?? error?.message)
+  return new Error(
+    ['Export', `HTTP ${status}`, detail, message]
+      .filter((part) => typeof part === 'string')
+      .join(': '),
   )
 }
 
-async function readBody(req: NodeJS.ReadableStream): Promise<Buffer> {
-  const chunks: Buffer[] = []
-  for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk as Uint8Array))
-  }
-  return Buffer.concat(chunks)
-}
-
-async function readBodyJson(req: NodeJS.ReadableStream): Promise<unknown> {
-  return JSON.parse((await readBody(req)).toString('utf8'))
-}
-
-export async function tryThrowFriendlyError(err: unknown): Promise<null> {
-  if (!isErrorWithResponse(err)) {
-    return null
+export async function tryThrowFriendlyError(stream: ResponseStream): Promise<void> {
+  let body: unknown
+  try {
+    body = await json(stream)
+  } catch (error) {
+    // A malformed gateway response should still report the original HTTP status.
+    if (error instanceof SyntaxError) return
+    throw error
   }
 
-  const contentType = err.response.headers['content-type']
-  if (typeof contentType !== 'string' || !contentType.includes('application/json')) {
-    return null
+  if (!stream.statusCode || !body || typeof body !== 'object') return
+
+  if ('error' in body || 'message' in body) {
+    throw createApiError(stream.statusCode, body as ApiErrorBody)
   }
-
-  const body = await readBodyJson(err.response.body)
-
-  if (!isRecord(body)) {
-    return null
-  }
-
-  const typedBody = body as ErrorBody
-  const status =
-    typeof err.response.statusCode === 'number' ? `HTTP ${err.response.statusCode}` : undefined
-  const error = typeof typedBody.error === 'string' ? typedBody.error : undefined
-  const message = typeof typedBody.message === 'string' ? typedBody.message : undefined
-  if (!error && !message) {
-    return null
-  }
-
-  throw new Error(['Export', status, error, message].filter(Boolean).join(': '))
 }

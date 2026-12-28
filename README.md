@@ -85,6 +85,16 @@ exportDataset({
 })
 ```
 
+## Retries
+
+On HTTP 429 or 5xx, the exporter retries the same request. In cursor mode, it retries only
+the affected page. Asset lookups and file downloads follow the same rule.
+
+`Retry-After` accepts seconds or an HTTP date. If the header is missing or invalid,
+the exporter waits `retryDelayMs` (default 1,500 ms). The default limits are 5 attempts
+per document request or asset lookup (`maxRetries`) and 10 per file (`maxAssetRetries`).
+Set either option to `0` to disable retries for those requests.
+
 ## Future improvements
 
 - Restore original filenames, keep track of duplicates, increase counter (`filename (<num>).ext`)

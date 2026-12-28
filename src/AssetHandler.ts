@@ -5,16 +5,11 @@ import {pipeline} from 'node:stream/promises'
 
 import PQueue from 'p-queue'
 
-import {setTimeout as delay} from 'node:timers/promises'
 import {through, throughObj} from './util/streamHelpers.js'
-import {
-  ASSET_DOWNLOAD_CONCURRENCY,
-  ASSET_DOWNLOAD_MAX_RETRIES,
-  DEFAULT_RETRY_DELAY,
-} from './constants.js'
+import {ASSET_DOWNLOAD_CONCURRENCY, ASSET_DOWNLOAD_MAX_RETRIES} from './constants.js'
 import {debug} from './debug.js'
 import {getUserAgent} from './getUserAgent.js'
-import {requestStream} from './requestStream.js'
+import {requestStream, RetryableHttpError, waitForRetry} from './requestStream.js'
 import type {
   AssetDocument,
   AssetMap,
@@ -219,7 +214,8 @@ export class AssetHandler {
 
     const doDownload = async (): Promise<boolean> => {
       let dlError: DownloadError | undefined
-      for (let attempt = 0; attempt < Math.max(1, this.maxRetries); attempt++) {
+      const maxAttempts = Math.max(1, this.maxRetries)
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           this.abortController.signal.throwIfAborted()
           return await this.downloadAsset(assetDoc, dstPath)
@@ -234,14 +230,6 @@ export class AssetHandler {
             )
             return true
           }
-          debug(
-            `Error downloading asset %s (destination: %s), attempt %d`,
-            assetDoc._id,
-            dstPath,
-            attempt,
-            err,
-          )
-
           dlError = downloadError
 
           if (
@@ -254,8 +242,12 @@ export class AssetHandler {
             break
           }
 
-          if (attempt + 1 < Math.max(1, this.maxRetries)) {
-            await delay(this.retryDelayMs ?? DEFAULT_RETRY_DELAY, undefined, {
+          if (attempt < maxAttempts) {
+            await waitForRetry(downloadError, {
+              target: `asset ${assetDoc._id}`,
+              attempt,
+              maxAttempts,
+              retryDelayMs: this.retryDelayMs,
               signal: this.abortController.signal,
             })
           }
@@ -329,6 +321,10 @@ export class AssetHandler {
       })
     } catch (err) {
       if (this.abortController.signal.aborted) throw err
+      if (err instanceof RetryableHttpError) {
+        err.message = `Referenced asset URL "${url}" returned ${err.message}`
+        throw err
+      }
       const message = 'Failed to create asset stream'
       if (err instanceof Error) {
         err.message = `${message}: ${err.message}`
